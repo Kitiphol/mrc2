@@ -3,6 +3,7 @@
 pub mod args;
 pub mod client;
 pub mod command;
+pub mod coordinator;
 pub mod node;
 pub mod resp;
 pub mod ring;
