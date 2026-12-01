@@ -1,3 +1,485 @@
 # Micro-Redis Cluster
 
-Mini 3: Micro-Redis sharded over a consistent-hash ring. Work in progress.
+Micro-Redis (Mini 2) sharded over a consistent-hash ring, in Rust on `tokio`.
+Clients use plain `redis-cli`. Storage nodes can be added and removed while
+traffic runs, with no acknowledged write lost and no key ever served by two
+nodes at once.
+
+**Flavor: consistent hashing the Dynamo way.** Each storage node owns many
+positions ("tokens", Dynamo's name for virtual nodes) on a 64-bit ring.
+When membership changes, the nodes that lose a range hand it straight to its
+new owner, as in Dynamo's bootstrapping (§4.9 of the paper). Linearizability
+and the Mini 2 extras (Lua, `MULTI`, expiry, blocking pops, 16 databases) are
+dropped, as Mini 3 allows. Replication, quorums, hinted handoff and vector
+clocks are the rest of Dynamo; they are out of scope here because the spec
+excludes replication.
+
+Contents:
+
+1. [Quick start](#quick-start)
+2. [Architecture](#architecture)
+3. [The ring](#the-ring)
+4. [Ownership: how nodes check it](#ownership-how-nodes-check-it)
+5. [The migration protocol](#the-migration-protocol)
+6. [Why no acknowledged write is lost](#why-no-acknowledged-write-is-lost)
+7. [Stale routers: how they catch up](#stale-routers-how-they-catch-up)
+8. [Experiments](#experiments)
+9. [How it was tested](#how-it-was-tested)
+10. [Where AI got it wrong](#where-ai-got-it-wrong)
+11. [Reference: commands, flags, scripts](#reference-commands-flags-scripts)
+
+---
+
+## Quick start
+
+Needs Rust 1.88+ and, for trying it by hand, `redis-cli` (`brew install redis`
+or `sudo apt install redis-tools`).
+
+```bash
+cargo build --release
+scripts/start-cluster.sh       # coordinator :7000, nodes :7001-7003, routers :6379 :6380
+```
+
+Talk to it through either router:
+
+```bash
+redis-cli -p 6379 SET greeting hello
+redis-cli -p 6380 GET greeting            # "hello": the other router sees it
+redis-cli -p 6379 RPUSH jobs a b c
+redis-cli -p 6380 LRANGE jobs 0 -1
+redis-cli -p 6379 EXISTS greeting jobs nope   # (integer) 2, keys on different nodes
+```
+
+Change membership while it runs:
+
+```bash
+target/release/cluster-ctl status
+NEW=$(scripts/start-node.sh)              # a fresh, empty node; prints its address
+target/release/cluster-ctl add-node $NEW  # returns once every key is where it belongs
+target/release/cluster-ctl remove-node 127.0.0.1:7001   # drains it first
+target/release/cluster-ctl status
+```
+
+Run the course checker (it clones and builds `mrc-check` into `tools/` the
+first time, or set `MRC_CHECK=/path/to/mrc-check`):
+
+```bash
+scripts/check.sh                          # default schedule: pause a router, add, resume, remove
+scripts/check.sh --strict                 # also fail on stale reads
+scripts/check.sh --schedule "sleep:2,stop,add,sleep:1,cont,sleep:1,stop,remove,sleep:1,cont,sleep:1" \
+                 --repeat --strict --duration 40s   # changes over and over
+```
+
+**Demo day** (the instructors run the checker; you change membership on cue):
+
+```bash
+scripts/check.sh --schedule "" --duration 600s     # terminal 1: traffic only
+# terminal 2, on cue:
+NEW=$(scripts/start-node.sh); target/release/cluster-ctl add-node $NEW
+target/release/cluster-ctl remove-node 127.0.0.1:7002
+kill -STOP $(cat run/router-6380.pid); sleep 3; kill -CONT $(cat run/router-6380.pid)
+```
+
+Stop everything with `scripts/stop-cluster.sh`. Logs are in `run/`.
+
+**Across machines.** Every process takes `--bind` (default `127.0.0.1`), and
+nodes are named by the address others use to reach them:
+
+```bash
+BIND=0.0.0.0 HOST=192.168.1.20 scripts/start-cluster.sh
+redis-cli -h 192.168.1.20 -p 6379 PING     # from another machine
+```
+
+---
+
+## Architecture
+
+```
+  redis-cli / mrc-check
+        │  RESP2
+        ▼
+  ┌──────────┐  ┌──────────┐       MRC.RING          ┌──────────────┐
+  │ router A │  │ router B │ ──────────────────────▶ │ coordinator  │◀── cluster-ctl
+  └────┬─────┘  └────┬─────┘  (poll 500 ms, or when  │ ring epoch e │   add-node / remove-node / status
+       │ forward     │         a node refuses)        └──────┬───────┘
+       ▼ by key      ▼                                       │ MRC.FREEZE / MRC.INSTALL
+  ┌─────────┐  ┌─────────┐  ┌─────────┐                      │
+  │ node 1  │  │ node 2  │  │ node 3  │◀─────────────────────┘
+  └─────────┘  └─────────┘  └─────────┘
+        └──── MRC.IMPORT (keys move node to node) ────┘
+```
+
+| Process | Binary | Holds | Job |
+| --- | --- | --- | --- |
+| Storage node | `mrc-node` | its keys; its current ring; during a change, the next ring | Runs commands for keys it owns; refuses the rest; copies leaving keys to their new owners |
+| Router | `mrc-router` | a possibly stale copy of the ring | Answers `PING`/`SELECT 0` itself; forwards everything else to the owner; on a refusal, catches up and retries |
+| Coordinator | `mrc-coordinator` | the authoritative ring | Runs membership changes, one at a time |
+| | `cluster-ctl` | nothing | Sends `add-node` / `remove-node` / `status` to the coordinator |
+
+All of them are separate processes that talk RESP2 over TCP, so it doesn't
+matter whether they share a machine.
+
+Code map:
+
+| File | What it is |
+| --- | --- |
+| `src/ring.rs` | The ring: positions, owners, and `ranges_leaving` (which ranges a node loses in a change) |
+| `src/store.rs` | One node's keys, ordered by ring position; the data commands |
+| `src/node.rs` | **The ownership rule and the migration commands** |
+| `src/coordinator.rs` | **The change procedure** |
+| `src/router.rs` | **Forwarding, catch-up and retry** |
+| `src/command.rs` | Sorting requests (local / one key / several keys / internal), arity errors |
+| `src/server.rs`, `src/client.rs`, `src/resp/` | TCP plumbing; `resp/` is the RESP2 parser from my Mini 2 |
+| `src/bin/` | The binaries, plus `mrc-bench` for the experiments |
+| `tests/` | Integration tests on an in-process cluster |
+| `scripts/` | Start/stop, the checker wrapper, planted bugs, benchmarks, plots |
+
+---
+
+## The ring
+
+* A key's position is the 64-bit **xxh3** of its raw bytes, **seed 0**
+  (`ring::key_hash`; a unit test pins it to the xxh3 reference value).
+* Each node gets `--vnodes` tokens (default 100). Token *i* of node `addr` sits
+  at `xxh3("<addr>#<i>")`.
+* A key belongs to the node with the first token at or after the key's
+  position, wrapping past the top of the ring.
+* A ring is a pure function of `(vnodes, sorted member list)`, plus an
+  **epoch** number that every change increases by one. Only that short list
+  travels over the network; every process computes the same owners from it.
+  Ties between tokens at the same position are broken by member index, the
+  same way everywhere.
+
+`Ring::ranges_leaving(next, me)` returns the ring ranges that `me` owns now
+but not in `next`. Between two consecutive token positions (from both rings),
+the owner in each ring is constant, so it checks one point per interval. A unit
+test compares it with brute force at thousands of positions and at every token
+boundary ±1.
+
+---
+
+## Ownership: how nodes check it
+
+Each node keeps `current` (the ring it serves under; empty until the
+coordinator installs one) and, while a change is in progress, `pending` (the
+ring the cluster is moving to). The ownership rule:
+
+> A node runs a command on key `k` only if
+> `owner(current, k) == me` **and** (no `pending`, or `owner(pending, k) == me`).
+
+The check and the command run in **the same critical section** (one mutex per
+node, never held across an `.await`). So no change can slip in between "I own
+it" and "I wrote it".
+
+Otherwise the node changes nothing and answers
+`-MRC-REFUSED epoch=<e> <reason>`, where `e` is the newest epoch it knows of
+and the reason is `not-owner`, `migrating` or `no-ring`. **Nodes never trust a
+router's idea of the ring.** That is what makes a stale router harmless.
+
+Multi-key `EXISTS` sent straight to a node is refused unless the node owns every
+key; routers split it by key and add up the answers.
+
+---
+
+## The migration protocol
+
+I chose **"freeze the moving ranges, copy them, flip ownership"**, the first of
+the spec's three options. A change from ring `R` (epoch `e`) to `R'`
+(epoch `e+1`) runs in three steps, driven by the coordinator
+(`coordinator.rs`, `run_change`):
+
+| Step | Coordinator sends | Each node does |
+| --- | --- | --- |
+| **1. Freeze and copy** | `MRC.FREEZE R'` to every member of `R`, in parallel, and waits for all | Sets `pending = R'`. From that instant, keys it is losing fail the ownership rule (they are "frozen"); everything else is served as before. Then it scans the leaving ranges a chunk at a time (512 keys) and sends each chunk to its new owner with `MRC.IMPORT`. It replies once every chunk is acknowledged. The new owner stores the copies but doesn't serve them yet: under its `current` ring it doesn't own them. |
+| **2. Install** | `MRC.INSTALL R'` to every node of `R` and `R'` (a removed node too), only after **every** step-1 reply | Sets `current = R'`, clears `pending`, then deletes the keys it handed over. |
+| **3. Publish** | (nothing) | The coordinator now hands `R'` to routers that ask. `cluster-ctl` returns. |
+
+Changes run **one at a time**: a second `add-node` waits for the first.
+
+`add-node` only accepts a node that answers `MRC.INFO` with epoch 0 and no
+keys. `remove-node` refuses to remove the last node. Node-side guards catch
+protocol bugs instead of hiding them:
+
+* `INSTALL` of a ring that would take keys from a node that was never frozen
+  for it is refused ("install before freeze").
+* `IMPORT` of a key the node is currently serving is refused.
+* `FREEZE` must be for exactly `current.epoch + 1`, with no other change pending.
+
+**Why freezing in chunks is still one consistent copy.** Nothing can write a
+frozen key, and no new key can appear in a frozen range: a write to a new key
+in that range is a write to a frozen key, so it's refused. So the old owner
+can copy a few hundred keys at a time and let other commands run in between,
+and the copy is still exactly the state at the freeze. Keys are stored ordered
+by ring position (`store.rs`), so each chunk is a range scan, not a scan of the
+whole store.
+
+**Why this method.** It has the fewest states to reason about. A key is in
+exactly one of three situations: served by its old owner, frozen (served by
+no one), or served by its new owner. The price is that a moving key is
+unavailable for the whole copy, which the latency experiment measures. Copying
+live and catching up afterwards, or moving one key at a time with ASK-style
+redirects, would shorten that stall, but each adds states where two nodes hold
+live data for the same key. That is exactly where these protocols go wrong.
+
+---
+
+## Why no acknowledged write is lost
+
+**Claim 1: at every instant, at most one node serves any key.** Take a change
+from `R` to `R'`.
+
+* *Before any freeze*, every node is at `R` with no pending ring, so only
+  `owner(R, k)` passes the rule.
+* *During step 1*, a node that has frozen passes the rule for `k` only if
+  `owner(R, k) == me == owner(R', k)`; one that hasn't, only if
+  `owner(R, k) == me`. Both conditions name `owner(R, k)`, so it's still at most
+  one node. A fresh node has no ring and serves nothing.
+* *During step 2*, which starts only after every node has frozen, a node is
+  either frozen at `R` (serves `k` only if `owner(R,k) = me = owner(R',k)`) or
+  installed at `R'` (serves `k` only if `owner(R',k) = me`). If the two owners
+  are the same node, only that node passes. If they differ, the old owner is
+  frozen and refuses, and only the new owner, once installed, serves.
+* *After step 2* everyone is at `R'`.
+
+A command runs only if it passes the rule inside the critical section that
+runs it, so no command ever runs on two nodes for the same key.
+
+**Claim 2: a write acknowledged before a change is on the new owner when it
+starts serving.** Say a write to `k` was acknowledged by node `S`, and `k`
+moves from `S` to `T`. `S` ran the write while serving `k`, so before it froze
+`k`. Nothing changes `k` on `S` after the freeze. `S` copies `k` after the
+freeze, so the copy includes the write. `T` stores the copy during step 1 and
+starts serving `k` only after installing `R'` in step 2. Step 2 starts only
+after `S` has said every copy was acknowledged. So the first state of `k` that
+`T` ever serves includes the write. Lists keep their order, because a list
+travels as one value.
+
+**Claim 3: once quiet, every read sees the write or a later one.** Writes
+after the change run on the key's single current owner (Claim 1), on top of
+the copied state (Claim 2). Deleting `k` from `S` in step 2 loses nothing:
+`S` no longer serves `k`, and no later change can start before step 2
+finishes. When the cluster is quiet, every router eventually has the newest
+ring (it polls, and a refusal makes it fetch). Its reads go to the current
+owner, which holds the write or a later one.
+
+**Refusals never hide a write.** A refused command changed nothing, so the
+router may retry it anywhere, any number of times.
+
+**What the failure model buys us.** Nodes, routers and the coordinator don't
+crash, and messages arrive eventually. So the coordinator always gets its
+replies, and no node is ever stuck frozen. If a change did fail (it would be
+our own bug), the coordinator logs it, doesn't publish the new ring, and
+`cluster-ctl` exits with status 1. There is no crash recovery: that is out of
+scope.
+
+---
+
+## Stale routers: how they catch up
+
+A router's ring is only a hint. When a node refuses with
+`MRC-REFUSED epoch=<e>`:
+
+* **`e` newer than the router's epoch:** the router fetches the ring from the
+  coordinator, then retries at once with the new owner.
+* **otherwise:** the key is frozen mid-move, or a node hasn't installed yet.
+  The router waits and retries, backing off from 1 ms to 50 ms.
+
+Clients never see a refusal. A refused command didn't run, so retrying is
+always safe. Fetches are serialized and rate-limited (at most one every 2 ms).
+Routers also poll every 500 ms, so they usually learn of a change before any
+node has to refuse them.
+
+**A paused router** (`SIGSTOP` in the checker) wakes with an old ring and maybe
+requests already in its socket buffers. Those requests go to the old owners.
+If a key moved, its old owner refuses, the router fetches the new ring, and
+retries at the new owner. If a request reached a node before it froze, it ran
+there, and the copy carries it over (Claim 2).
+
+**A removed node that has been shut down.** A router that slept through the
+removal may still hold a connection to it, so its next request gets no reply.
+Retrying after a broken connection is unsafe in general, because the command
+might have run. Here it is safe:
+
+* A node is shut down only after `remove-node` finished.
+* From its freeze onwards, a node being removed refuses every key.
+* Before its freeze, it answered each request as soon as it ran it, and the
+  router sends one request at a time per connection.
+
+So if the node is no longer in the newest ring, a request that got no reply
+never ran, and the router retries it elsewhere. If the node *is* still a
+member, the router can't tell, and returns an error instead of guessing. That
+never happened in our runs: in the failure model, members' connections don't
+break.
+
+---
+
+## Experiments
+
+One 2-vCPU Linux VM runs everything, so compare the numbers, not their size.
+Full tables, methods and the commands to rerun them are in
+[docs/experiments.md](docs/experiments.md).
+
+**Balance.** `mrc-bench balance`: 1M keys, 10 nodes, mean of 5 rings. The
+fullest node holds this many times the average: **2.30** with 1 vnode,
+**1.63** with 10, **1.15** with 100 (our default) and **1.05** with 1,000.
+The spread shrinks roughly as 1/√vnodes.
+
+**Movement.** `mrc-bench movement`: adding or removing one node moves about
+1/N of the keys, all to or from that node. `hash mod N` moves (N−1)/N:
+
+| Change | Our ring | 1/N | `hash mod N` |
+| --- | ---: | ---: | ---: |
+| add 3 → 4 | 0.252 | 0.250 | 0.750 |
+| add 9 → 10 | 0.106 | 0.100 | 0.900 |
+| remove 4 → 3 | 0.253 | 0.250 | 0.750 |
+
+![Movement](docs/movement.png)
+
+**Latency during an add.** `mrc-bench migration`: 200k keys, 16 clients,
+half on keys that will move and half on keys that won't, then a 4th node
+joins (about 60k keys copied, 98–145 ms). Over three runs, non-moving keys
+kept their median (p50 0.32–0.40 ms, against 0.25–0.29 ms before), and their
+p99 rose to 5–7.5 ms while the copy competed for CPU. Moving keys stall for up
+to the whole change (p99 100–176 ms): that is the cost of freezing a range
+until its copy is done. Copying one range at a time would shorten it.
+
+![Latency around an add](docs/migration-latency.png)
+
+**Router overhead.** `scripts/bench-router.sh` (`redis-benchmark`, 50 clients,
+random keys, median of 5): a single Micro-Redis does **106k** SET/s and
+**111k** GET/s. Through a router to 1 node: **56k** and **61k**; to 3 nodes:
+**54k** and **50k**. The extra network hop roughly halves throughput on this
+machine.
+
+---
+
+## How it was tested
+
+```bash
+cargo test --release                 # 50 tests, about 10 s
+scripts/test-planted-bugs.sh         # each planted bug must make tests fail
+scripts/check.sh --strict            # the course checker
+```
+
+**Unit tests** (in `src/`): the ring (xxh3 seed 0, owners, adds move keys only
+to the new node, `ranges_leaving` against brute force, wire format); the store
+(Redis replies and errors, range scans in chunks); the node (refusals,
+freeze → copy → install on two real nodes, the protocol guards); command
+parsing; flags.
+
+**Integration tests** (`tests/`, an in-process cluster on real sockets). Each
+checks one claim from the argument above:
+
+| Test | Claim it checks |
+| --- | --- |
+| `add_node_under_load_loses_no_acknowledged_write` | Claims 1–3 during an add, with 8 clients writing through 2 routers and a deliberately slow copy |
+| `remove_node_under_load_drains_it` | Same for a remove; the removed node ends empty |
+| `stale_router_is_refused_and_catches_up` | The old owner refuses a moved key; a stale router keeps retrying instead of answering, then lands the write on the new owner |
+| `only_moving_keys_wait_during_a_change` | Non-moving keys answer in under 50 ms during a ~1 s change; moving keys wait, then succeed |
+| `changes_run_one_at_a_time` | Two simultaneous adds give epochs 2 and 3 |
+| `repeated_changes_lose_nothing` | 8 changes in a row under load |
+| `bad_changes_are_rejected` | Adding a member or a non-empty node, removing a stranger or the last node |
+| `every_key_lands_on_its_owner`, `nodes_refuse_keys_they_do_not_own`, `commands_behave_like_redis`, `exists_spans_nodes`, `redis_cli_works_through_a_router`, `routers_poll_for_changes` | The static cluster |
+
+**Planted bugs** (cargo features) prove the tests can fail. Each breaks one
+step of the protocol:
+
+| Feature | What it breaks | Caught by (every run) |
+| --- | --- | --- |
+| `bug-no-freeze` | Old owners keep serving keys while copying them | `add_node_under_load…`, `remove_node_under_load…`, `only_moving_keys…`, `repeated_changes…` |
+| `bug-trust-router` | Nodes run whatever routers send | the above plus `stale_router_is_refused…`, `nodes_refuse_keys…`, `changes_run_one_at_a_time` |
+
+**The course checker** (`mrc-check`), on this machine:
+
+| Run | Result |
+| --- | --- |
+| Default schedule (pause a router, add, resume, remove) | PASS, 57,948 ops, 0 errors |
+| `--strict --repeat --rate 0` for 40 s: both routers paused in turn, 7 adds and 7 removes, removed nodes shut down | PASS, 817,194 ops, 0 errors, 0 violations |
+| Same with migrations slowed (`NODE_ARGS="--chunk-keys 2 --chunk-pause-ms 5"`), twice | PASS, 0 errors, 0 violations |
+| `bug-trust-router` build, default schedule | FAIL, 62 lost writes |
+| `bug-no-freeze` build, default schedule | **PASS**: the copy takes about 1 ms, so no write lands in the window |
+| `bug-no-freeze` build, slowed migrations | FAIL, 24 lost writes |
+
+The fifth row is worth knowing. A passing checker run doesn't prove much when
+migrations are fast. Slow them down (`NODE_ARGS` above) to give races a chance
+to happen.
+
+---
+
+## Where AI got it wrong
+
+I built this with an AI assistant (Claude). Concrete cases where it was wrong,
+and how each was caught:
+
+1. **It nearly "fixed" a correct protocol.** A checker run against the normal
+   build reported 52 lost writes, including an `RPUSH` that returned length 1
+   on a list holding about 150 items: a textbook split brain. The assistant
+   started hunting for a race in the migration. Isolating the schedule step by
+   step showed every step passing on its own, and fresh binaries passing every
+   time. The real cause: just before, it had run
+   `cargo test --release --features bug-trust-router`, which rebuilds
+   `target/release/mrc-node` *with the planted bug*. The "correct" run was the
+   broken build. Fix: `scripts/test-planted-bugs.sh` builds each bug into its
+   own `target/<bug>/` directory. Lesson: check what binary you are testing
+   before changing a protocol you can prove correct.
+2. **A flawed experiment.** Its first migration-latency benchmark reported only
+   61 requests on non-moving keys during a 78 ms change, which would mean the
+   "unaffected" keys were badly affected. It was the benchmark: each client
+   picked random keys in a closed loop, so within about a millisecond every
+   client was waiting on some moving key. Caught by checking the operation
+   count against the expected rate. Fix: separate clients for moving and
+   non-moving keys.
+3. **A first router design that failed availability.** Its first router
+   returned an error on any broken node connection, on the grounds that
+   retrying might run a write twice. True in general, but here it caused 11
+   failed requests in a checker run that shut removed nodes down. The safe
+   retry needed an argument specific to this protocol (see *Stale routers*).
+4. **A planted bug that was too easy to catch.** The first `bug-trust-router`
+   also switched off the "never import over a served key" guard, so migrations
+   failed outright and the bug looked easy to catch for the wrong reason. Now
+   the bug affects client commands only.
+
+---
+
+## Reference: commands, flags, scripts
+
+**Through a router**, as in Redis:
+
+* `GET`, `SET key value` (no options), `RPUSH`, `LPUSH`, `LRANGE`, `LLEN`
+* `EXISTS key [key ...]`: one request per key to its owner, then the sum
+* `PING [msg]`: answered by the router
+* `SELECT 0` succeeds; any other database is an error
+* Anything else gets `ERR unknown command`
+
+**Internal** (`MRC.*`):
+
+* Nodes: `MRC.FREEZE`, `MRC.IMPORT`, `MRC.INSTALL`, `MRC.INFO`, `MRC.KEYS` (debugging)
+* Coordinator: `MRC.RING`, `MRC.ADD`, `MRC.REMOVE`, `MRC.STATUS`
+* Router: `MRC.EPOCH`
+
+**Binaries** (each takes `--help`):
+
+| Binary | Flags |
+| --- | --- |
+| `mrc-node` | `--port 7001 --bind 127.0.0.1 --standalone --chunk-keys 512 --chunk-pause-ms 0` |
+| `mrc-coordinator` | `--nodes A,B,C --vnodes 100 --port 7000 --bind 127.0.0.1` |
+| `mrc-router` | `--port 6379 --bind 127.0.0.1 --coordinator 127.0.0.1:7000 --poll-ms 500` |
+| `cluster-ctl` | `[--coordinator ADDR] add-node ADDR \| remove-node ADDR \| status`; exits 0 once a change has finished, 1 if it failed |
+
+**Scripts:**
+
+| Script | What it does |
+| --- | --- |
+| `scripts/start-cluster.sh` | Starts a coordinator, nodes and routers (`NODES`, `VNODES`, `ROUTERS`, `BIND`, `HOST`, `NODE_ARGS`) |
+| `scripts/start-node.sh` | Starts one fresh node and prints its address: the checker's `--start-node` |
+| `scripts/stop-node.sh` | Stops one node: the checker's `--stop-node` |
+| `scripts/stop-cluster.sh` | Stops everything |
+| `scripts/check.sh` | Runs `mrc-check` against a fresh cluster |
+| `scripts/test-planted-bugs.sh` | Shows each planted bug is caught |
+| `scripts/bench-router.sh` | Router-overhead benchmark |
+| `scripts/plots.py` | Redraws `docs/*.png` from `docs/data/` |
+
+**Limitations.** No replication, persistence or crash recovery, and no
+fault-tolerant coordinator, all as the spec allows. No blocking pops and no
+databases other than 0. The router doesn't pipeline to nodes. There's no
+authentication, so don't expose the ports beyond a trusted network.
