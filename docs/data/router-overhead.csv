@@ -1,0 +1,7 @@
+setup,pipeline,set_rps,get_rps
+standalone,1,106326,111111
+standalone,16,503778,536193
+1-node,1,55897,60753
+1-node,16,116144,126903
+3-node,1,54362,50492
+3-node,16,91157,95328
