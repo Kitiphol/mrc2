@@ -1,0 +1,7 @@
+phase,keys,ops,p50_us,p99_us,max_us
+before,moving,56079,249,851,11311
+before,not-moving,55737,250,858,11535
+during,moving,24,1418,100031,100031
+during,not-moving,1029,397,7455,16143
+after,moving,53444,283,666,5871
+after,not-moving,52086,287,681,5539

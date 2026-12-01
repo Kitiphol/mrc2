@@ -1,0 +1,9 @@
+loaded 200000 keys in 3.695972668s
+add-node: Simple("OK epoch 2, 4 nodes, 59699 keys copied in 95 ms")
+59699 of 200000 keys moved (29.8%); the change took 97.5 ms
+before     moving:   56079 ops  p50    249 us  p99     851 us  max   11311 us
+before not-moving:   55737 ops  p50    250 us  p99     858 us  max   11535 us
+during     moving:      24 ops  p50   1418 us  p99  100031 us  max  100031 us
+during not-moving:    1029 ops  p50    397 us  p99    7455 us  max   16143 us
+ after     moving:   53444 ops  p50    283 us  p99     666 us  max    5871 us
+ after not-moving:   52086 ops  p50    287 us  p99     681 us  max    5539 us
