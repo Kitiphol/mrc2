@@ -15,6 +15,11 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 
+[features]
+# Planted bugs. Each one breaks one step of the migration protocol; the tests
+# in tests/migration.rs must fail with it. See README "How it was tested".
+bug-no-freeze = []
+bug-trust-router = []
 
 [profile.release]
 # A panic halfway through a command would leave the store half-updated.
