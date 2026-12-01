@@ -1,0 +1,7 @@
+//! Micro-Redis Cluster: Micro-Redis sharded over a consistent-hash ring.
+
+pub mod args;
+pub mod client;
+pub mod command;
+pub mod resp;
+pub mod server;
