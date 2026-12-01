@@ -6,3 +6,4 @@ pub mod command;
 pub mod resp;
 pub mod ring;
 pub mod server;
+pub mod store;
