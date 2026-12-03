@@ -18,5 +18,5 @@ while listening "$HOST" "$port"; do port=$((port + 1)); done
 
 nohup "$BIN/mrc-node" --bind "$BIND" --port "$port" ${NODE_ARGS:-} "$@" >"$RUN/node-$port.log" 2>&1 </dev/null &
 echo $! >"$RUN/node-$port.pid"
-wait_port "$HOST" "$port"
+wait_port "$HOST" "$port" "$(cat "$RUN/node-$port.pid")"
 echo "$HOST:$port"
