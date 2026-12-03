@@ -171,10 +171,25 @@ The check and the command run in **the same critical section** (one mutex per
 node, never held across an `.await`). So no change can slip in between "I own
 it" and "I wrote it".
 
-Otherwise the node changes nothing and answers
-`-MRC-REFUSED epoch=<e> <reason>`, where `e` is the newest epoch it knows of
-and the reason is `not-owner`, `migrating` or `no-ring`. **Nodes never trust a
-router's idea of the ring.** That is what makes a stale router harmless.
+Otherwise the node changes nothing and says so. **Nodes never trust a
+router's idea of the ring**, which is what makes a stale router harmless.
+There are two ways to decline, and the difference matters:
+
+| Reply | Meaning | What the sender should do |
+| --- | --- | --- |
+| `-MOVED <epoch> <addr>` | I don't own `k`; `<addr>` does | Ask `<addr>`, now |
+| `-MRC-REFUSED <epoch> migrating` | `k` is in flight: its old owner has it frozen and its new owner won't serve it until the change is installed | Wait and ask again |
+| `-MRC-REFUSED <epoch> no-ring` | I have no ring, so I can't name anyone | Fetch a ring, or wait |
+
+`MOVED` means the same as in Redis Cluster, with an epoch where Redis has a
+slot number. A node only sends it when **both** rings it knows agree on an
+owner that isn't itself. If they disagree the key is moving, so no address is
+worth sending anyone to, and the node says `migrating` instead. That keeps
+the epoch and the address in a `MOVED` always consistent: the named node
+really is the owner under the ring whose epoch is quoted.
+
+Multi-key `EXISTS` sent straight to a node is declined unless the node owns
+every key; routers split it by key and add up the answers.
 
 Multi-key `EXISTS` sent straight to a node is refused unless the node owns every
 key; routers split it by key and add up the answers.
@@ -276,24 +291,44 @@ scope.
 
 ## Stale routers: how they catch up
 
-A router's ring is only a hint. When a node refuses with
-`MRC-REFUSED epoch=<e>`:
+A router's ring is only a hint, and it learns a new one three ways, cheapest
+first:
 
-* **`e` newer than the router's epoch:** the router fetches the ring from the
-  coordinator, then retries at once with the new owner.
-* **otherwise:** the key is frozen mid-move, or a node hasn't installed yet.
-  The router waits and retries, backing off from 1 ms to 50 ms.
+1. **Epoch piggyback.** Each node connection opens with `MRC.HELLO`, after
+   which every reply on it is `[<epoch>, <reply>]`. So ordinary traffic on
+   keys that did *not* move still tells the router that a change happened,
+   for about ten extra bytes per reply and no extra round trip. The router
+   notes the epoch and refetches in the background while the client's request
+   carries on. Connections that never send `MRC.HELLO` get plain replies, so
+   `redis-cli` can still be pointed straight at a node to inspect it.
+2. **A `MOVED` redirect**, which names the right node *and* carries the
+   epoch, so the request succeeds immediately without waiting for that
+   refetch. Redirects are followed up to 8 times per request, in case the
+   node that named one is itself behind; after that the router falls back to
+   fetching the ring. A node that redirects to itself is treated the same way.
+3. **Polling** the coordinator every 500 ms, a backstop for a router with no
+   traffic at all.
 
-Clients never see a refusal. A refused command didn't run, so retrying is
-always safe. Fetches are serialized and rate-limited (at most one every 2 ms).
-Routers also poll every 500 ms, so they usually learn of a change before any
-node has to refuse them.
+Only the third needs the coordinator, so a busy router keeps serving right
+through a membership change even if the coordinator is unreachable. A
+`migrating` reply is the one case with nothing to redirect to: the router
+waits and retries, backing off from 1 ms to 50 ms.
+
+Clients never see any of these replies. A declined command didn't run, so
+retrying it is always safe. Fetches are serialized and rate-limited to one
+every 2 ms.
+
+`MRC.STATS` on a router reports `[epoch, rings fetched from the coordinator,
+member count]`, which is how the claim above was checked: see
+[How it was tested](#how-it-was-tested).
 
 **A paused router** (`SIGSTOP` in the checker) wakes with an old ring and maybe
 requests already in its socket buffers. Those requests go to the old owners.
-If a key moved, its old owner refuses, the router fetches the new ring, and
-retries at the new owner. If a request reached a node before it froze, it ran
-there, and the copy carries it over (Claim 2).
+If a key moved, its old owner answers `MOVED`, and the router follows that
+straight to the new owner; the epoch it carries also starts a background
+refetch, so the router's own ring catches up shortly after. If a request
+reached a node before it froze, it ran there, and the copy carries it over
+(Claim 2).
 
 **A removed node that has been shut down.** A router that slept through the
 removal may still hold a connection to it, so its next request gets no reply.
@@ -374,7 +409,8 @@ checks one claim from the argument above:
 | --- | --- |
 | `add_node_under_load_loses_no_acknowledged_write` | Claims 1–3 during an add, with 8 clients writing through 2 routers and a deliberately slow copy |
 | `remove_node_under_load_drains_it` | Same for a remove; the removed node ends empty |
-| `stale_router_is_refused_and_catches_up` | The old owner refuses a moved key; a stale router keeps retrying instead of answering, then lands the write on the new owner |
+| `stale_router_follows_redirects_without_the_coordinator` | The old owner answers `MOVED` instead of serving; a router frozen so it cannot fetch any ring still reads and writes every moved key correctly, its fetch count never moves, and the writes land on the new owner |
+| `piggyback_tells_a_router_about_a_change_without_a_refusal` | A router that never polls learns the new epoch from an ordinary reply on a key that did *not* move, and refetches exactly once |
 | `only_moving_keys_wait_during_a_change` | Non-moving keys answer in under 50 ms during a ~1 s change; moving keys wait, then succeed |
 | `changes_run_one_at_a_time` | Two simultaneous adds give epochs 2 and 3 |
 | `repeated_changes_lose_nothing` | 8 changes in a row under load |
@@ -389,6 +425,36 @@ step of the protocol:
 | `bug-no-freeze` | Old owners keep serving keys while copying them | `add_node_under_load…`, `remove_node_under_load…`, `only_moving_keys…`, `repeated_changes…` |
 | `bug-trust-router` | Nodes run whatever routers send | the above plus `stale_router_is_refused…`, `nodes_refuse_keys…`, `changes_run_one_at_a_time` |
 
+**An independent review.** A separate agent, given the design and told to
+break it rather than confirm it, attacked redirect loops, the frozen
+boundary, the wrapper, the handshake and epoch ordering. It added five tests
+(`tests/adversarial.rs`), which are kept: whole-cluster snapshots through an
+add and a remove (over 1,000 snapshots × 120 keys, never two servers for one
+key), redirect chains followed from every node at every instant during a
+change and in a hand-built mid-install window (no cycles, longest chain 1),
+the wrapper over 18 reply shapes, and epochs never going backwards. It found
+no safety defect, and three other things: the needless error on a read whose
+connection broke, and the two script and documentation bugs listed under
+[Where AI got it wrong](#where-ai-got-it-wrong). All three are fixed.
+
+**Redirects and piggyback, on a live cluster.** A router started with
+`--poll-ms 3600000` never polls, so after its first fetch the only way it can
+hear about a change is from the nodes themselves:
+
+```
+600 keys loaded through it
+  MRC.STATS before the change: epoch 1, 1 fetch, 3 members
+  cluster-ctl add-node        -> epoch 2, 174 of 600 keys moved
+  MRC.STATS straight after:    epoch 1, 1 fetch, 3 members   (still stale)
+  600 reads through it:         600 / 600 correct
+  MRC.STATS after that traffic: epoch 2, 2 fetches, 4 members
+```
+
+Every moved key was served correctly while the router's own ring was still
+wrong, by following `MOVED`. The whole change cost that router **one** extra
+fetch, triggered in the background by a piggybacked epoch, and no client saw
+an error.
+
 **The course checker** (`mrc-check`), on this machine:
 
 | Run | Result |
@@ -399,6 +465,7 @@ step of the protocol:
 | `bug-trust-router` build, default schedule | FAIL, 62 lost writes |
 | `bug-no-freeze` build, default schedule | **PASS**: the copy takes about 1 ms, so no write lands in the window |
 | `bug-no-freeze` build, slowed migrations | FAIL, 24 lost writes |
+| Default and strict/repeated runs back to back, three rounds | PASS, no violations in any run |
 
 The fifth row is worth knowing. A passing checker run doesn't prove much when
 migrations are fast. Slow them down (`NODE_ARGS` above) to give races a chance
@@ -434,7 +501,50 @@ and how each was caught:
    retrying might run a write twice. True in general, but here it caused 11
    failed requests in a checker run that shut removed nodes down. The safe
    retry needed an argument specific to this protocol (see *Stale routers*).
-4. **A planted bug that was too easy to catch.** The first `bug-trust-router`
+4. **A test failure that looked like a protocol bug but was a script race.**
+   After adding `MOVED`, a strict checker run reported 676,115 safety
+   violations, and the assistant's first instinct was that the new redirect
+   path had broken ownership. It had not. `stop-cluster.sh` sent SIGTERM and
+   returned **without waiting for the processes to exit**, so the next
+   `start-cluster.sh` raced them: the new coordinator died with "Address
+   already in use", while `wait_port` saw the *old* coordinator still
+   listening and reported success. The cluster then ran against a stale
+   coordinator holding a ring full of dead nodes. Caught by noticing the run
+   was not reproducible, then reproducing the mechanism directly: start a
+   coordinator, start a second on the same port, and watch `wait_port` pass
+   while the process it was waiting for is already gone. Fixed by making
+   `stop-cluster.sh` wait for each process to really exit (escalating to
+   SIGKILL), by giving `wait_port` the pid it is waiting for so a stranger's
+   listener can never be mistaken for ours, and by refusing to start when a
+   port is already busy. Five back-to-back runs then passed with no
+   violations. Lesson: before believing a distributed-systems bug, check that
+   the system under test is the one you think you started.
+5. **A redirect that quoted an epoch from the wrong ring.** The first
+   `MOVED` used the newest epoch the node knew but took the address from its
+   *current* ring. During a migration those disagree, so a node could answer
+   "epoch 2 says X owns it" when X was the epoch-1 owner — sending routers
+   to a node that was about to refuse them, and bouncing them between two
+   nodes that both decline. Found by reading the code rather than by a test:
+   no test failed, because the router's backoff hid it as latency. Fixed by
+   only redirecting when both rings agree on the owner, so the epoch and the
+   address in a `MOVED` always come from the same ring.
+6. **A `kill` that could hit an innocent process.** `stop-node.sh` killed
+   whatever pid its file named, with no check that the pid was still the
+   node. `pid_max` is 32768 on this machine and a checker run churns through
+   pids fast, so the number gets reused: during review this killed a
+   coordinator twice, which then looked like a cluster fault. Found by an
+   independent agent that was testing something else and noticed its own
+   processes dying. Fixed by gating every signal on `is_ours`, which checks
+   the pid really is one of our binaries; a stale pid file now logs a note
+   instead of firing. Verified by pointing a pid file at an unrelated
+   `sleep` and watching it survive. Same lesson as case 4: most of my
+   "distributed systems bugs" were my own test harness.
+7. **A doc comment that stopped being true.** After the fix in case 5, the
+   `migrating` reply also covers keys the node does not own, but the module
+   comment still said it meant "the key is mine and leaving". Nothing failed;
+   the code was right and the explanation was wrong, which is the kind of
+   error that survives a test suite and misleads the next reader.
+8. **A planted bug that was too easy to catch.** The first `bug-trust-router`
    also switched off the "never import over a served key" guard, so migrations
    failed outright and the bug looked easy to catch for the wrong reason. Now
    the bug affects client commands only.
@@ -455,7 +565,7 @@ and how each was caught:
 
 * Nodes: `MRC.FREEZE`, `MRC.IMPORT`, `MRC.INSTALL`, `MRC.INFO`, `MRC.KEYS` (debugging)
 * Coordinator: `MRC.RING`, `MRC.ADD`, `MRC.REMOVE`, `MRC.STATUS`
-* Router: `MRC.EPOCH`
+* Router: `MRC.EPOCH`, `MRC.STATS` (epoch, rings fetched from the coordinator, member count)
 
 **Binaries** (each takes `--help`):
 
@@ -483,3 +593,22 @@ and how each was caught:
 fault-tolerant coordinator, all as the spec allows. No blocking pops and no
 databases other than 0. The router doesn't pipeline to nodes. There's no
 authentication, so don't expose the ports beyond a trusted network.
+
+Three consequences worth stating precisely, because an independent review of
+this code went looking for them:
+
+* **A node that dies and restarts on the same address is not recovered.**
+  Nothing re-installs a ring on it, so it answers `no-ring`, and the router
+  keeps retrying its keys until `give_up` (60 s) and then returns
+  `-TRYAGAIN`. Reads are retried a few times after a dropped connection,
+  since re-running a read is always safe, but a write whose connection broke
+  while its node is still a member is reported rather than retried: the
+  router cannot tell whether it ran. Making this better means crash
+  recovery, which the spec excludes.
+* **No timeout on an internal call.** A node that accepts a connection and
+  then never answers would stall a membership change indefinitely, because
+  the coordinator waits for every freeze. The failure model has no such node.
+* **A migration freezes a whole range at once.** A key that is moving is
+  unavailable for the length of the copy, not just its own transfer. Copying
+  one range at a time would shorten that, and the correctness argument
+  applies unchanged range by range.

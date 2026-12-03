@@ -64,6 +64,16 @@ pub fn classify(args: &[Bytes]) -> Req {
     }
 }
 
+/// Does this command only read? Such a command can be retried even when we
+/// cannot tell whether a previous attempt ran, because running it twice is
+/// the same as running it once and it changes nothing either way.
+pub fn is_read_only(args: &[Bytes]) -> bool {
+    matches!(
+        args[0].to_ascii_uppercase().as_slice(),
+        b"GET" | b"LRANGE" | b"LLEN" | b"EXISTS" | b"PING"
+    )
+}
+
 /// `-ERR unknown command 'FOO', with args beginning with: 'x' `
 pub fn unknown_command(args: &[Bytes]) -> Frame {
     let mut msg = format!(
@@ -109,6 +119,24 @@ mod tests {
         );
         assert_eq!(c(&["SELECT", "0"]), Req::Select);
         assert_eq!(c(&["MRC.INFO"]), Req::Internal);
+    }
+
+    #[test]
+    fn reads_are_told_from_writes() {
+        let ro = |v: &[&str]| {
+            is_read_only(
+                &v.iter()
+                    .map(|a| Bytes::from(a.to_string()))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        assert!(ro(&["GET", "k"]));
+        assert!(ro(&["lrange", "l", "0", "-1"]));
+        assert!(ro(&["LLEN", "l"]));
+        assert!(ro(&["EXISTS", "a", "b"]));
+        assert!(!ro(&["SET", "k", "v"]));
+        assert!(!ro(&["LPUSH", "l", "a"]));
+        assert!(!ro(&["RPUSH", "l", "a"]));
     }
 
     #[test]
