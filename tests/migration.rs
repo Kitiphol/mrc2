@@ -387,19 +387,65 @@ async fn bad_changes_are_rejected() {
             .unwrap_err()
             .contains("not a member")
     );
-    // A node that already holds data (here: a current member's twin that was
-    // used standalone) is not "fresh".
     let mut cl = c.router_client(0).await;
-    cmd(&mut cl, &["SET", "x", "1"]).await;
+    for i in 0..60 {
+        cmd(&mut cl, &["SET", &format!("x{i}"), "1"]).await;
+    }
+    // A node that was added, drained and removed can be added back: it holds
+    // no keys, and the change hands it the current ring.
     let used = c.new_node().await;
     c.coord.add_node(&used).await.unwrap();
     c.coord.remove_node(&used).await.unwrap();
-    let e = c.coord.add_node(&used).await.unwrap_err();
-    assert!(e.contains("not a fresh"), "{e}");
-    c.coord.remove_node(&m[0]).await.unwrap();
-    let e = c.coord.remove_node(&m[1]).await.unwrap_err();
+    assert_eq!(
+        c.nodes[&used].key_count(),
+        0,
+        "a removed node should be empty"
+    );
+    let again = c.coord.add_node(&used).await.unwrap();
+    assert_eq!(again.ring.epoch, 4);
+    assert!(c.nodes[&used].key_count() > 0, "it got no keys back");
+    for i in 0..60 {
+        assert_eq!(cmd(&mut cl, &["GET", &format!("x{i}")]).await, bulk("1"));
+    }
+    c.assert_placement();
+    // A node that still holds data is refused: its keys would be unreachable.
+    let dirty = c.new_node().await;
+    let solo = micro_redis_cluster::ring::Ring::new(1, 8, [dirty.clone()]);
+    let mut direct = Client::connect(&dirty).await.unwrap();
+    let mut install = vec!["MRC.INSTALL".to_string(), dirty.clone()];
+    install.extend(
+        solo.to_args()
+            .iter()
+            .map(|a| String::from_utf8_lossy(a).to_string()),
+    );
+    assert_eq!(
+        cmd(
+            &mut direct,
+            &install.iter().map(String::as_str).collect::<Vec<_>>()
+        )
+        .await,
+        Frame::ok()
+    );
+    assert_eq!(
+        cmd(&mut direct, &["SET", "stowaway", "v"]).await,
+        Frame::ok()
+    );
+    let e = c.coord.add_node(&dirty).await.unwrap_err();
+    assert!(e.contains("already holds 1 keys"), "{e}");
+    // Drain down to a single node; that one cannot be removed.
+    while c.ring().members.len() > 1 {
+        let victim = c.ring().members[0].clone();
+        c.coord.remove_node(&victim).await.unwrap();
+    }
+    let last = c.ring().members[0].clone();
+    let e = c.coord.remove_node(&last).await.unwrap_err();
     assert!(e.contains("last node"), "{e}");
-    assert_eq!(cmd(&mut cl, &["GET", "x"]).await, bulk("1"));
+    // Everything written at the start survived every one of those changes.
+    for i in 0..60 {
+        assert_eq!(cmd(&mut cl, &["GET", &format!("x{i}")]).await, bulk("1"));
+    }
+    // No assert_placement here: this test deliberately leaves a node outside
+    // the cluster holding a key, which is exactly what that check forbids.
 }
 
 /// Many changes in a row, with traffic: still nothing lost.

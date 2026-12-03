@@ -51,11 +51,22 @@ wait_port() { # host port [pid]
 is_ours() { # pid [name]
   local pid="$1" want="${2:-}" comm
   comm=$(ps -o comm= -p "$pid" 2>/dev/null | tr -d ' []') || return 1
+  # Linux prints the basename here; macOS prints the full path. Keep only
+  # the last component, or this check fails for everything on a Mac -- which
+  # it did, and stop-cluster.sh then skipped every kill and still said
+  # "stopped".
+  comm=${comm##*/}
   case "$comm" in
     mrc-node | mrc-router | mrc-coordinator) ;;
     *) return 1 ;;
   esac
   [ -z "$want" ] || [ "$comm" = "$want" ]
+}
+
+# Pids of our processes with the given name, this user's only.
+ours_named() { # name
+  command -v pgrep >/dev/null || return 0
+  pgrep -x -u "$(id -u)" "$1" 2>/dev/null || true
 }
 
 # Wait for a pid to exit, escalating to SIGKILL. Returns 1 if it survives.
