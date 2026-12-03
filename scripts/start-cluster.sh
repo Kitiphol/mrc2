@@ -23,6 +23,9 @@ if ls "$RUN"/*.pid >/dev/null 2>&1; then
   echo "a cluster seems to be running already (pid files in $RUN); run scripts/stop-cluster.sh first" >&2
   exit 1
 fi
+# Second line of defence: a process with no pid file (a leftover from a run
+# that was killed) must not be inherited by this cluster.
+require_free "$HOST" "$COORD_PORT" $ROUTERS $(seq $((COORD_PORT + 1)) $((COORD_PORT + NODES)))
 
 members=()
 for i in $(seq 1 "$NODES"); do
@@ -31,20 +34,20 @@ for i in $(seq 1 "$NODES"); do
   echo $! >"$RUN/node-$port.pid"
   members+=("$HOST:$port")
 done
-for m in "${members[@]}"; do wait_port "${m%:*}" "${m##*:}"; done
+for m in "${members[@]}"; do wait_port "${m%:*}" "${m##*:}" "$(cat "$RUN/node-${m##*:}.pid")"; done
 
 nodes_csv=$(IFS=,; echo "${members[*]}")
 "$BIN/mrc-coordinator" --bind "$BIND" --port "$COORD_PORT" --vnodes "$VNODES" \
   --nodes "$nodes_csv" >"$RUN/coordinator.log" 2>&1 &
 echo $! >"$RUN/coordinator.pid"
-wait_port "$HOST" "$COORD_PORT"
+wait_port "$HOST" "$COORD_PORT" "$(cat "$RUN/coordinator.pid")"
 
 for port in $ROUTERS; do
   "$BIN/mrc-router" --bind "$BIND" --port "$port" --coordinator "$HOST:$COORD_PORT" \
     >"$RUN/router-$port.log" 2>&1 &
   echo $! >"$RUN/router-$port.pid"
 done
-for port in $ROUTERS; do wait_port "$HOST" "$port"; done
+for port in $ROUTERS; do wait_port "$HOST" "$port" "$(cat "$RUN/router-$port.pid")"; done
 
 echo "coordinator  $HOST:$COORD_PORT   ($VNODES vnodes per node)"
 echo "nodes        ${members[*]}"
