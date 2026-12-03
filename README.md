@@ -391,10 +391,20 @@ machine.
 ## How it was tested
 
 ```bash
-cargo test --release                 # 50 tests, about 10 s
+scripts/verify.sh                    # everything below, with a summary, ~6 min
+```
+
+Or one stage at a time:
+
+```bash
+cargo test --release                 # 59 tests, about 10 s
 scripts/test-planted-bugs.sh         # each planted bug must make tests fail
+scripts/requirements.sh              # 58 live checks, one per requirement
 scripts/check.sh --strict            # the course checker
 ```
+
+[TESTING.md](TESTING.md) maps every requirement to the test that covers it and
+the `redis-cli` command that shows it by hand, and says what is *not* tested.
 
 **Unit tests** (in `src/`): the ring (xxh3 seed 0, owners, adds move keys only
 to the new node, `ranges_leaving` against brute force, wire format); the store
@@ -544,7 +554,25 @@ and how each was caught:
    comment still said it meant "the key is mine and leaving". Nothing failed;
    the code was right and the explanation was wrong, which is the kind of
    error that survives a test suite and misleads the next reader.
-8. **A planted bug that was too easy to catch.** The first `bug-trust-router`
+8. **A "stopped" that stopped nothing, on macOS only.** The fix for case 6
+   gated every `kill` on `is_ours`, which read the process name from
+   `ps -o comm=`. On Linux that prints the basename; **on macOS it prints the
+   full path**, so the comparison failed for every process: `stop-cluster.sh`
+   skipped all of them and still printed `stopped`. The next start then hit
+   "something is already listening on 127.0.0.1:7000". Reported from a Mac,
+   which this VM could not reproduce; confirmed by putting a fake `ps` on the
+   PATH that prints full paths, watching the old code leave all six processes
+   running, and watching the fix stop them. Two lessons: a portability
+   assumption in a one-line shell helper is still a bug, and a cleanup script
+   must *verify* rather than assume, so `stop-cluster.sh` now re-checks at the
+   end and refuses to say `stopped` while anything of ours is alive.
+9. **A check that was stricter than the thing it protected.** `add-node`
+   demanded a node at epoch 0 *and* holding no keys, so a node that had been
+   drained and removed could never be added back — a natural operation, and
+   the first thing a user tried. Only "holds no keys" actually matters: the
+   install hands the node the current ring whatever its epoch. The over-strict
+   half was never questioned because every test added fresh nodes.
+10. **A planted bug that was too easy to catch.** The first `bug-trust-router`
    also switched off the "never import over a served key" guard, so migrations
    failed outright and the bug looked easy to catch for the wrong reason. Now
    the bug affects client commands only.
@@ -584,6 +612,8 @@ and how each was caught:
 | `scripts/start-node.sh` | Starts one fresh node and prints its address: the checker's `--start-node` |
 | `scripts/stop-node.sh` | Stops one node: the checker's `--stop-node` |
 | `scripts/stop-cluster.sh` | Stops everything |
+| `scripts/verify.sh` | **Every check in this project, with a PASS/FAIL summary** (`--quick` to skip the long runs) |
+| `scripts/requirements.sh` | 58 live checks, one per requirement (see [TESTING.md](TESTING.md)) |
 | `scripts/check.sh` | Runs `mrc-check` against a fresh cluster |
 | `scripts/test-planted-bugs.sh` | Shows each planted bug is caught |
 | `scripts/bench-router.sh` | Router-overhead benchmark |
