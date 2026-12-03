@@ -104,13 +104,32 @@ impl Coordinator {
         if old.contains(addr) {
             return Err(format!("{addr} is already a member"));
         }
-        // The new node must be running and empty.
+        // The node must be reachable and hold no keys. What its epoch says
+        // does not matter: a node that was drained and removed is a fine
+        // candidate to add back, and the install below hands it the current
+        // ring. What must not be absorbed is a node that still holds data,
+        // because those keys would either be unreachable (no node owns them
+        // under the new ring) or shadow keys of the same name elsewhere.
         match call_once(addr, &["MRC.INFO"]).await {
             Ok(Frame::Array(info)) => {
-                if info.get(1) != Some(&Frame::Integer(0))
-                    || info.get(3) != Some(&Frame::Integer(0))
-                {
-                    return Err(format!("{addr} is not a fresh, empty node: {info:?}"));
+                let int = |i: usize| match info.get(i) {
+                    Some(Frame::Integer(n)) => *n,
+                    _ => -1,
+                };
+                match (int(3), int(2)) {
+                    (0, 0) => {}
+                    (keys, _) if keys != 0 => {
+                        return Err(format!(
+                            "{addr} already holds {keys} keys, so it cannot be added; \
+                             add a node that holds none"
+                        ));
+                    }
+                    (_, pending) => {
+                        return Err(format!(
+                            "{addr} is in the middle of a change to epoch {pending}; \
+                             try again once it has finished"
+                        ));
+                    }
                 }
             }
             Ok(other) => return Err(format!("{addr} answered MRC.INFO with {other:?}")),
