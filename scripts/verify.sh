@@ -46,6 +46,13 @@ if [ "$QUICK" = 0 ]; then
     scripts/check.sh --strict --repeat --rate 0 \
     --schedule "sleep:2,stop,add,sleep:1,cont,sleep:1,stop,remove,sleep:1,cont,sleep:1" \
     --duration 30s
+  # The run that matters most. At full speed a migration finishes in about a
+  # millisecond, so hardly any write lands in the window and a broken
+  # protocol can still pass. Slowing the copy down is what makes the
+  # bug-no-freeze build fail, so it is also what gives a real race a chance.
+  stage "checker slow copy" "migrations slowed, so races have a window" \
+    env NODE_ARGS="--chunk-keys 2 --chunk-pause-ms 30" \
+    scripts/check.sh --strict --duration 30s
 fi
 
 echo

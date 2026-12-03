@@ -95,3 +95,17 @@ require_free() { # host port...
     fi
   done
 }
+
+# Send raw RESP bytes to a port and print the reply lines, carriage returns
+# stripped and newlines turned into spaces. Uses bash's own /dev/tcp rather
+# than nc and timeout: macOS ships no timeout at all, and its nc has no -q,
+# so the GNU spelling of this probe fails there with an empty reply.
+raw_talk() { # host port payload-with-\r\n-escapes
+  local host="$1" port="$2" payload="$3" line out=""
+  { exec 3<>"/dev/tcp/$host/$port"; } 2>/dev/null || { echo "(cannot connect)"; return 1; }
+  printf '%b' "$payload" >&3
+  # The server keeps the connection open, so stop on a quiet second.
+  while IFS= read -r -t 1 line <&3; do out="$out${line%$'\r'} "; done
+  exec 3<&- 3>&-
+  printf '%s' "${out% }"
+}

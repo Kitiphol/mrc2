@@ -70,7 +70,7 @@ ok "cluster" "the first ring has all 3 nodes at epoch 1" "1 3" \
 echo
 echo "RESP2 and the commands a client may send"
 ok "resp2" "raw PING on a socket returns +PONG" "+PONG" \
-  "$(printf '*1\r\n$4\r\nPING\r\n' | timeout 3 nc -q1 127.0.0.1 6379 | tr -d '\r\n')"
+  "$(raw_talk 127.0.0.1 6379 '*1\r\n$4\r\nPING\r\n')"
 ok "commands" "PING" "PONG" "$($R PING)"
 ok "commands" "PING with a message" "hi there" "$($R PING 'hi there')"
 ok "commands" "SET" "OK" "$($R SET greeting hello)"
@@ -122,9 +122,9 @@ ok "ownership" "and it stores nothing for it" "" "$(redis-cli -p 7001 SET "$vict
 # --------------------------------------------------------------- piggyback
 echo
 echo "Epoch piggyback (MRC.HELLO) and plain replies without it"
-plain=$(printf '*1\r\n$4\r\nPING\r\n' | timeout 3 nc -q1 127.0.0.1 7001 | tr -d '\r\n')
+plain=$(raw_talk 127.0.0.1 7001 '*1\r\n$4\r\nPING\r\n')
 ok "piggyback" "a connection that never says MRC.HELLO gets plain replies" "+PONG" "$plain"
-wrapped=$(printf '*1\r\n$9\r\nMRC.HELLO\r\n*1\r\n$4\r\nPING\r\n' | timeout 3 nc -q1 127.0.0.1 7001 | tr -d '\r' | tr '\n' ' ')
+wrapped=$(raw_talk 127.0.0.1 7001 '*1\r\n$9\r\nMRC.HELLO\r\n*1\r\n$4\r\nPING\r\n')
 okmatch "piggyback" "after MRC.HELLO every reply carries the epoch" ":1 *2 :1 +PONG" "$wrapped"
 
 # --------------------------------------------------------------- cluster-ctl
@@ -178,6 +178,7 @@ echo "A router that cannot poll still serves a change (MOVED + piggyback)"
 target/release/mrc-router --port 6381 --coordinator 127.0.0.1:7000 --poll-ms 3600000 \
   >run/router-6381.log 2>&1 &
 echo $! >run/router-6381.pid
+disown 2>/dev/null || true # stop-cluster.sh kills it later; no job notice, please
 wait_port 127.0.0.1 6381 "$(cat run/router-6381.pid)" || true
 redis-cli -p 6381 GET key1 >/dev/null
 before=$(redis-cli -p 6381 MRC.STATS | tr '\n' ' ')

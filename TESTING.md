@@ -19,7 +19,14 @@ stage failed. The stages, and what each one is for:
 | tests | `cargo test --release` (59) | the ring, the store, the protocol, and the correctness claims under load |
 | planted bugs | `scripts/test-planted-bugs.sh` | the tests can actually fail: two deliberate bugs are each caught |
 | requirements | `scripts/requirements.sh` (58 checks) | every requirement, checked against a live cluster |
-| checker | `scripts/check.sh` | the course's black-box checker finds no lost write and no stale read |
+| checker ×4 | `scripts/check.sh` in four configurations | the course's black-box checker finds no lost write and no stale read: default, `--strict`, repeated changes at full speed, and **with migrations slowed** |
+
+The last of those four matters most. At full speed a migration finishes in
+about a millisecond, so almost no write lands in the window and a broken
+protocol can still pass; `bug-no-freeze` does exactly that. With
+`NODE_ARGS="--chunk-keys 2 --chunk-pause-ms 30"` the same build fails with
+over a thousand lost writes. A checker run that passes quickly proves less
+than it looks like it does.
 
 Run them individually if a stage fails; each is a script of its own.
 
@@ -42,6 +49,7 @@ from `scripts/start-cluster.sh` running.
 | One membership change at a time | `changes_run_one_at_a_time` | two `add-node` commands at once: epochs 2 and 3 |
 | No acknowledged write lost, no key served by two nodes | `add_node_under_load_loses_no_acknowledged_write`, `remove_node_under_load_drains_it`, `repeated_changes_lose_nothing`, `no_key_is_ever_served_by_two_nodes_during_a_change` | the checker, §3 |
 | Clients never see an error on a correct cluster | the checker counts them: `0 error replies` | §3 |
+| Plain RESP2 on the wire, so any Redis client works | `commands_behave_like_redis`, `piggyback_wraps_every_reply_shape_and_only_for_askers` | §2, raw bytes |
 | `GET`, `SET`, `EXISTS`, `LPUSH`, `RPUSH`, `LRANGE`, `LLEN` | `commands_behave_like_redis` | §2 |
 | Multi-key `EXISTS` across nodes | `exists_spans_nodes` | `redis-cli -p 6379 EXISTS a b c` |
 | `SELECT 0` only; `PING` answered by the router | `commands_behave_like_redis` | `redis-cli -p 6379 -n 3 PING` → out of range |
@@ -83,6 +91,33 @@ for i in $(seq 1 300); do redis-cli -p 6379 SET key$i v$i; done
 target/release/cluster-ctl status           # each node holds roughly a third
 redis-cli -p 7001 GET key1                  # MOVED 1 127.0.0.1:700x  (if 7001 isn't the owner)
 ```
+
+---
+
+### Raw RESP2, and the epoch piggyback
+
+To look at the bytes rather than at `redis-cli`'s rendering, use the helper in
+`scripts/lib.sh`. It speaks TCP through bash itself, so it needs neither `nc`
+nor `timeout`; **macOS ships no `timeout` at all and its `nc` has no `-q`**, so
+the usual GNU one-liner for this returns nothing there.
+
+```bash
+. scripts/lib.sh
+
+raw_talk 127.0.0.1 6379 '*1\r\n$4\r\nPING\r\n'
+# +PONG                     plain RESP2 from a router
+
+raw_talk 127.0.0.1 7001 '*1\r\n$4\r\nPING\r\n'
+# +PONG                     a node, for a client that never said MRC.HELLO
+
+raw_talk 127.0.0.1 7001 '*1\r\n$9\r\nMRC.HELLO\r\n*1\r\n$4\r\nPING\r\n'
+# :1 *2 :1 +PONG            the epoch, then every reply wrapped [epoch, reply]
+```
+
+The third line is the whole piggyback mechanism: `:1` answers the handshake,
+then `*2 :1 +PONG` is the ordinary `+PONG` with the node's epoch in front of
+it. A router learns about a membership change from that number, without having
+to be refused and without asking the coordinator.
 
 ---
 
@@ -240,7 +275,25 @@ is the whole demonstration.
 
 ---
 
-## 8. What is not tested
+## 8. What `verify.sh` does not cover
+
+It runs every correctness check, but not these:
+
+| Not covered | Why, and how to do it |
+| --- | --- |
+| The four experiments | They produce the README's numbers rather than checking correctness, and take several minutes: `target/release/mrc-bench balance`, `movement`, `migration`, and `scripts/bench-router.sh` |
+| Several machines | Needs a second machine; §6 |
+| macOS-specific paths | A Linux run cannot exercise them. One bug here (`ps -o comm=` printing a full path on macOS) was invisible on Linux, so **run `verify.sh` on the Mac you will demo from** |
+| Long soak runs | The longest stage is about a minute |
+| Node crashes | Out of the stated failure model; §9 |
+
+The checker stages need `mrc-check`. The first run clones and builds it into
+`tools/`, so that one needs a network; after that it is local. Set
+`MRC_CHECK=/path/to/mrc-check` to use a copy you already have.
+
+---
+
+## 9. What is not tested
 
 Said plainly, because a test suite that claims too much is worse than one that
 admits its limits:
