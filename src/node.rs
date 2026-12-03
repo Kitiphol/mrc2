@@ -17,8 +17,29 @@
 //! ```
 //!
 //! and it checks this in the same critical section that runs the command.
-//! Otherwise it answers `-MRC-REFUSED epoch=<e> <reason>` and changes nothing.
-//! It never trusts the router's idea of the ring.
+//! It never trusts the router's idea of the ring. Otherwise it changes
+//! nothing and answers one of:
+//!
+//! * `-MOVED <epoch> <addr>`: I don't own `k`; under my ring `<addr>` does.
+//!   The sender can go straight there, with no detour via the coordinator.
+//!   (Same meaning as Redis Cluster's `MOVED`, with an epoch in place of a
+//!   slot number.)
+//! * `-MRC-REFUSED <epoch> migrating`: `k` is in flight, so nobody serves it
+//!   right now and there is no address worth sending anyone to. Wait and ask
+//!   again. This covers both sides of a move: `k` is mine and leaving, and
+//!   `k` is not mine but my two rings disagree about whose it is (its old
+//!   owner has it frozen, and its new owner holds the copy but will not
+//!   serve it until the change is installed).
+//! * `-MRC-REFUSED <epoch> no-ring`: I have no ring, so I can't name anyone.
+//!
+//! # Epoch piggyback
+//!
+//! A client that sends `MRC.HELLO` once gets `:<epoch>` back, and from then
+//! on **every** reply on that connection is `[<epoch>, <reply>]`: the node's
+//! epoch beside the answer. Routers use it to notice a membership change
+//! from ordinary traffic, without waiting for a poll or being refused.
+//! Connections that never send `MRC.HELLO` (`redis-cli`, say) see plain
+//! replies, so a node stays easy to inspect by hand.
 //!
 //! # Internal commands (sent by the coordinator, or by another node)
 //!
@@ -44,8 +65,11 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-/// Error code that marks a refusal. Routers look for it.
+/// Error code for "nobody serves this key right now; ask again".
 pub const REFUSED: &str = "MRC-REFUSED";
+
+/// Error code for "I don't own this key; `<addr>` does".
+pub const MOVED: &str = "MOVED";
 
 #[derive(Clone, Debug)]
 pub struct NodeConfig {
@@ -126,13 +150,34 @@ impl State {
             .map_or(self.current.epoch, |p| p.epoch.max(self.current.epoch))
     }
 
-    fn refusal(&self, why: Refusal) -> Frame {
-        let reason = match why {
-            Refusal::NoRing => "no-ring",
-            Refusal::NotOwner => "not-owner",
-            Refusal::Migrating => "migrating",
+    /// The reply for a key this node will not serve: a redirect when it can
+    /// name a settled owner, otherwise "ask again".
+    ///
+    /// A redirect is only sent when **both** rings this node knows agree on
+    /// an owner that is not itself. If they disagree, the key is in flight:
+    /// its old owner has it frozen and its new owner will not serve it until
+    /// the change is installed, so there is no address worth sending anyone
+    /// to. Naming one anyway would bounce the sender between two nodes that
+    /// both decline, and would pair the pending epoch with an address taken
+    /// from the older ring. The epoch reported is therefore always the epoch
+    /// of a ring under which the named address really is the owner.
+    fn refusal(&self, why: Refusal, hash: u64) -> Frame {
+        let epoch = self.known_epoch();
+        let settled = || {
+            let now = self.current.owner_of_hash(hash)?;
+            let next = match &self.pending {
+                Some(p) => p.owner_of_hash(hash)?,
+                None => now,
+            };
+            (now == next && Some(now) != self.me.as_deref()).then_some(now)
         };
-        Frame::error(format!("{REFUSED} epoch={} {reason}", self.known_epoch()))
+        match why {
+            Refusal::NoRing => Frame::error(format!("{REFUSED} {epoch} no-ring")),
+            Refusal::NotOwner | Refusal::Migrating => match settled() {
+                Some(owner) => Frame::error(format!("{MOVED} {epoch} {owner}")),
+                None => Frame::error(format!("{REFUSED} {epoch} migrating")),
+            },
+        }
     }
 
     /// Learn (or confirm) my own name.
@@ -201,7 +246,7 @@ impl Node {
         let key = Key::new(key);
         let mut st = self.lock();
         if let Err(why) = st.check(self.cfg.standalone, key.hash) {
-            return st.refusal(why);
+            return st.refusal(why, key.hash);
         }
         st.store.execute(&key, args)
     }
@@ -213,7 +258,7 @@ impl Node {
         let st = self.lock();
         for k in &keys {
             if let Err(why) = st.check(self.cfg.standalone, k.hash) {
-                return st.refusal(why);
+                return st.refusal(why, k.hash);
             }
         }
         let n = keys
@@ -453,12 +498,38 @@ fn parse_import(args: &[Bytes]) -> Result<(u64, Vec<(Key, Value)>), Frame> {
     Ok((epoch, out))
 }
 
+/// Per-connection state: whether this peer asked for epoch piggyback.
+#[derive(Default)]
+pub struct NodeSession {
+    piggyback: bool,
+}
+
 impl Handler for Node {
-    type Session = ();
+    type Session = NodeSession;
 
-    fn session(&self) {}
+    fn session(&self) -> NodeSession {
+        NodeSession::default()
+    }
 
-    async fn handle(&self, _: &mut (), args: Vec<Bytes>) -> Frame {
+    async fn handle(&self, s: &mut NodeSession, args: Vec<Bytes>) -> Frame {
+        // The handshake replies with the epoch itself, so a router learns it
+        // on connect; piggyback starts with the *next* reply.
+        if args[0].eq_ignore_ascii_case(b"MRC.HELLO") {
+            s.piggyback = true;
+            return Frame::Integer(self.epoch() as i64);
+        }
+        let reply = self.dispatch(args).await;
+        if s.piggyback {
+            // The epoch is read after the command ran, so it is never older
+            // than the state the reply describes.
+            return Frame::Array(vec![Frame::Integer(self.epoch() as i64), reply]);
+        }
+        reply
+    }
+}
+
+impl Node {
+    async fn dispatch(&self, args: Vec<Bytes>) -> Frame {
         let req = command::classify(&args);
         if let Some(f) = command::local_reply(&req) {
             return f;
@@ -487,11 +558,13 @@ mod tests {
     }
 
     async fn run(n: &Node, v: &[&str]) -> Frame {
-        n.handle(&mut (), a(v)).await
+        n.handle(&mut NodeSession::default(), a(v)).await
     }
 
-    fn refused(f: &Frame) -> bool {
-        matches!(f, Frame::Error(e) if e.starts_with(REFUSED))
+    /// The node declined to serve this key, by either route: a redirect to
+    /// the owner, or "ask again later".
+    fn not_served(f: &Frame) -> bool {
+        matches!(f, Frame::Error(e) if e.starts_with(REFUSED) || e.starts_with(MOVED))
     }
 
     /// A key owned by `who` in `r`.
@@ -506,7 +579,7 @@ mod tests {
     async fn refuses_everything_before_it_has_a_ring() {
         let n = Node::new(NodeConfig::default());
         let f = run(&n, &["SET", "k", "v"]).await;
-        assert_eq!(f, Frame::error("MRC-REFUSED epoch=0 no-ring"));
+        assert_eq!(f, Frame::error("MRC-REFUSED 0 no-ring"));
         assert_eq!(run(&n, &["PING"]).await, Frame::Simple("PONG".into()));
     }
 
@@ -515,17 +588,23 @@ mod tests {
         let r = Ring::new(1, 16, ["a:1".to_string(), "b:1".to_string()]);
         let n = Node::new(NodeConfig::default());
         assert_eq!(
-            n.handle(&mut (), ring_args("MRC.INSTALL", "a:1", &r)).await,
+            n.handle(
+                &mut NodeSession::default(),
+                ring_args("MRC.INSTALL", "a:1", &r)
+            )
+            .await,
             Frame::ok()
         );
         let mine = key_of(&r, "a:1");
         let theirs = key_of(&r, "b:1");
         assert_eq!(run(&n, &["SET", &mine, "v"]).await, Frame::ok());
+        // Not mine: a redirect naming the owner, not a bare refusal.
         let f = run(&n, &["SET", &theirs, "v"]).await;
-        assert_eq!(f, Frame::error("MRC-REFUSED epoch=1 not-owner"));
+        assert_eq!(f, Frame::error("MOVED 1 b:1"));
         // A refused command changes nothing.
         assert_eq!(n.key_count(), 1);
-        assert!(refused(&run(&n, &["EXISTS", &mine, &theirs]).await));
+        // EXISTS over a key it doesn't own is declined as a whole.
+        assert!(not_served(&run(&n, &["EXISTS", &mine, &theirs]).await));
         assert_eq!(run(&n, &["EXISTS", &mine, &mine]).await, Frame::Integer(2));
     }
 
@@ -542,39 +621,55 @@ mod tests {
         let src = Node::new(NodeConfig::default());
         let r1 = Ring::new(1, 32, ["src:1".to_string()]);
         let r2 = r1.with_member(&taddr);
-        src.handle(&mut (), ring_args("MRC.INSTALL", "src:1", &r1))
-            .await;
+        src.handle(
+            &mut NodeSession::default(),
+            ring_args("MRC.INSTALL", "src:1", &r1),
+        )
+        .await;
         let leaving = key_of(&r2, &taddr);
         let staying = key_of(&r2, "src:1");
         run(&src, &["RPUSH", &leaving, "a", "b"]).await;
         run(&src, &["SET", &staying, "s"]).await;
 
         let copied = src
-            .handle(&mut (), ring_args("MRC.FREEZE", "src:1", &r2))
+            .handle(
+                &mut NodeSession::default(),
+                ring_args("MRC.FREEZE", "src:1", &r2),
+            )
             .await;
         assert_eq!(copied, Frame::Integer(1));
         assert_eq!(
             run(&src, &["RPUSH", &leaving, "c"]).await,
-            Frame::error("MRC-REFUSED epoch=2 migrating")
+            Frame::error("MRC-REFUSED 2 migrating")
         );
         assert_eq!(
             run(&src, &["GET", &staying]).await,
             Frame::Bulk(Bytes::from("s"))
         );
         // The target has the copy but, still without a ring, refuses it.
+        // It cannot redirect: with no ring it can't name an owner.
         assert_eq!(target.key_count(), 1);
-        assert!(refused(&run(&target, &["LLEN", &leaving]).await));
+        assert_eq!(
+            run(&target, &["LLEN", &leaving]).await,
+            Frame::error("MRC-REFUSED 0 no-ring")
+        );
 
         // Commit: the target first, then the source.
         assert_eq!(
             target
-                .handle(&mut (), ring_args("MRC.INSTALL", &taddr, &r2))
+                .handle(
+                    &mut NodeSession::default(),
+                    ring_args("MRC.INSTALL", &taddr, &r2)
+                )
                 .await,
             Frame::ok()
         );
         assert_eq!(
-            src.handle(&mut (), ring_args("MRC.INSTALL", "src:1", &r2))
-                .await,
+            src.handle(
+                &mut NodeSession::default(),
+                ring_args("MRC.INSTALL", "src:1", &r2)
+            )
+            .await,
             Frame::ok()
         );
         assert_eq!(
@@ -585,7 +680,11 @@ mod tests {
             ])
         );
         assert_eq!(src.key_count(), 1, "the source deletes what it handed over");
-        assert!(refused(&run(&src, &["LLEN", &leaving]).await));
+        // Now that it has installed, the old owner redirects to the new one.
+        assert_eq!(
+            run(&src, &["LLEN", &leaving]).await,
+            Frame::error(format!("MOVED 2 {taddr}"))
+        );
     }
 
     #[tokio::test]
@@ -593,24 +692,33 @@ mod tests {
         let n = Node::new(NodeConfig::default());
         let r1 = Ring::new(1, 8, ["a:1".to_string()]);
         let r2 = r1.with_member("b:1");
-        n.handle(&mut (), ring_args("MRC.INSTALL", "a:1", &r1))
-            .await;
+        n.handle(
+            &mut NodeSession::default(),
+            ring_args("MRC.INSTALL", "a:1", &r1),
+        )
+        .await;
         let f = n
-            .handle(&mut (), ring_args("MRC.INSTALL", "a:1", &r2))
+            .handle(
+                &mut NodeSession::default(),
+                ring_args("MRC.INSTALL", "a:1", &r2),
+            )
             .await;
         assert!(matches!(f, Frame::Error(e) if e.contains("before freeze")));
         // A stale install is refused; a repeated one is harmless.
         assert!(matches!(
             n.handle(
-                &mut (),
+                &mut NodeSession::default(),
                 ring_args("MRC.INSTALL", "a:1", &Ring::new(0, 8, ["a:1".to_string()]))
             )
             .await,
             Frame::Error(_)
         ));
         assert_eq!(
-            n.handle(&mut (), ring_args("MRC.INSTALL", "a:1", &r1))
-                .await,
+            n.handle(
+                &mut NodeSession::default(),
+                ring_args("MRC.INSTALL", "a:1", &r1)
+            )
+            .await,
             Frame::ok()
         );
     }
@@ -619,7 +727,11 @@ mod tests {
     async fn import_never_overwrites_a_served_key() {
         let n = Node::new(NodeConfig::default());
         let r = Ring::new(1, 8, ["a:1".to_string()]);
-        n.handle(&mut (), ring_args("MRC.INSTALL", "a:1", &r)).await;
+        n.handle(
+            &mut NodeSession::default(),
+            ring_args("MRC.INSTALL", "a:1", &r),
+        )
+        .await;
         let f = run(&n, &["MRC.IMPORT", "2", "k", "S", "v"]).await;
         assert!(matches!(f, Frame::Error(e) if e.contains("protocol bug")));
         let f = run(&n, &["MRC.IMPORT", "1", "k", "S", "v"]).await;

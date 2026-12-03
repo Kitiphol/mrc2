@@ -117,7 +117,7 @@ async fn nodes_refuse_keys_they_do_not_own() {
     let mut direct = Client::connect(a).await.unwrap();
     assert_eq!(
         cmd(&mut direct, &["SET", &k, "v"]).await,
-        Frame::error("MRC-REFUSED epoch=1 not-owner")
+        Frame::error(format!("MOVED 1 {b}"))
     );
     assert_eq!(c.nodes[a].key_count(), 0);
     let mut direct = Client::connect(b).await.unwrap();

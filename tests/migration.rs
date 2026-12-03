@@ -151,57 +151,140 @@ async fn remove_node_under_load_drains_it() {
     c.assert_placement();
 }
 
-/// A router that missed a change keeps sending a moved key to its old
-/// owner. The old owner must refuse (so the write can't be stranded there),
-/// and once the router catches up the write lands on the new owner.
-/// Fails with `bug-trust-router`.
+/// A router that missed a change still sends a moved key to its old owner.
+/// The old owner must not serve it: it answers `-MOVED <epoch> <addr>`, and
+/// the router follows that to the right node. The point of this test is that
+/// it works **without the coordinator**: the router is frozen, so it cannot
+/// fetch a ring at all, and its own view stays at the old epoch the whole
+/// time. Fails with `bug-trust-router`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn stale_router_is_refused_and_catches_up() {
+async fn stale_router_follows_redirects_without_the_coordinator() {
     let mut c = Cluster::start(3, 50, 1, NodeConfig::default()).await;
     let (stale_addr, stale) = c.add_router(Duration::from_secs(3600)).await;
-    stale.set_stale(true); // it will not learn about the change on its own
+    let mut cl = Client::connect(&stale_addr).await.unwrap();
+    // Write through it first, so its node connections already exist and were
+    // handshaked at the old epoch.
+    for i in 0..200 {
+        assert_eq!(
+            cmd(&mut cl, &["SET", &format!("r{i}"), "before"]).await,
+            Frame::ok()
+        );
+    }
+    stale.set_stale(true); // from here it cannot learn a ring, by any route
+    let fetches_before = stale.fetches();
+    let before = c.ring();
 
     let new = c.new_node().await;
-    let before = c.ring();
     c.coord.add_node(&new).await.unwrap();
     let after = c.ring();
-    let moved = (0..)
-        .map(|i| format!("moved{i}"))
-        .find(|k| after.owner(k.as_bytes()) == Some(new.as_str()))
-        .unwrap();
-    let old_owner = before.owner(moved.as_bytes()).unwrap().to_string();
 
-    // Straight to the old owner: refused, and nothing is stored there.
+    // The keys that moved to the new node, as the router still misroutes them.
+    let moved: Vec<String> = (0..200)
+        .map(|i| format!("r{i}"))
+        .filter(|k| after.owner(k.as_bytes()) == Some(new.as_str()))
+        .collect();
+    assert!(
+        moved.len() > 10,
+        "too few keys moved to test with: {}",
+        moved.len()
+    );
+
+    // Asked directly, the old owner names the new one instead of serving it.
+    let old_owner = before.owner(moved[0].as_bytes()).unwrap().to_string();
     let mut direct = Client::connect(&old_owner).await.unwrap();
-    let r = cmd(&mut direct, &["SET", &moved, "x"]).await;
-    assert_eq!(r, Frame::error("MRC-REFUSED epoch=2 not-owner"));
+    assert_eq!(
+        cmd(&mut direct, &["GET", &moved[0]]).await,
+        Frame::error(format!("MOVED 2 {new}"))
+    );
 
-    // Through the stale router: the command keeps being refused and retried
-    // rather than answered from the wrong node...
-    let mut cl = Client::connect(&stale_addr).await.unwrap();
-    let pending = tokio::spawn(async move {
-        let r = cl.call(&["SET", &moved, "late"]).await.unwrap();
-        (r, cl, moved)
-    });
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(
-        !pending.is_finished(),
-        "a stale router got an answer for a moved key"
+    // Through the stale router: every moved key reads and writes correctly,
+    // purely by following redirects.
+    for k in &moved {
+        assert_eq!(
+            cmd(&mut cl, &["GET", k]).await,
+            bulk("before"),
+            "read of {k}"
+        );
+        assert_eq!(
+            cmd(&mut cl, &["SET", k, "after"]).await,
+            Frame::ok(),
+            "write of {k}"
+        );
+    }
+    for k in &moved {
+        assert_eq!(cmd(&mut cl, &["GET", k]).await, bulk("after"));
+    }
+    assert_eq!(
+        stale.fetches(),
+        fetches_before,
+        "the router asked the coordinator even though redirects were enough"
     );
-    assert_eq!(stale.ring().epoch, 1);
-    // ...until it may catch up, and then it lands on the new owner.
-    stale.set_stale(false);
-    let (r, mut cl, moved) = pending.await.unwrap();
-    assert_eq!(r, Frame::ok());
-    assert_eq!(stale.ring().epoch, 2);
-    assert_eq!(cmd(&mut cl, &["GET", &moved]).await, bulk("late"));
-    assert!(
-        c.nodes[&old_owner]
-            .dump()
-            .iter()
-            .all(|(k, _)| k.as_ref() != moved.as_bytes())
+    assert_eq!(
+        stale.ring().epoch,
+        before.epoch,
+        "the router is still stale"
     );
+
+    // The writes landed on the new owner, not back on the old one.
+    let held = c.nodes[&new].dump();
+    for k in &moved {
+        assert!(
+            held.iter().any(|(hk, _)| hk.as_ref() == k.as_bytes()),
+            "{k} is not on its new owner"
+        );
+        assert!(
+            !c.nodes[&old_owner]
+                .dump()
+                .iter()
+                .any(|(hk, _)| hk.as_ref() == k.as_bytes()),
+            "{k} is still on the old owner"
+        );
+    }
     c.assert_placement();
+}
+
+/// Epoch piggyback: a router learns about a change from an ordinary reply on
+/// a key that did **not** move, with no refusal, no redirect and no poll.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn piggyback_tells_a_router_about_a_change_without_a_refusal() {
+    let mut c = Cluster::start(3, 50, 1, NodeConfig::default()).await;
+    // Poll effectively never, so polling cannot be the source of the news.
+    let (addr, r) = c.add_router(Duration::from_secs(3600)).await;
+    let mut cl = Client::connect(&addr).await.unwrap();
+    for i in 0..200 {
+        cmd(&mut cl, &["SET", &format!("p{i}"), "v"]).await;
+    }
+    assert_eq!(r.ring().epoch, 1);
+    let fetches_before = r.fetches();
+
+    let new = c.new_node().await;
+    c.coord.add_node(&new).await.unwrap();
+    let after = c.ring();
+    assert_eq!(after.epoch, 2);
+
+    // A key that did not move: its owner serves it as usual. The only way
+    // the router can hear about epoch 2 is the epoch on that reply.
+    let staying = (0..200)
+        .map(|i| format!("p{i}"))
+        .find(|k| after.owner(k.as_bytes()) != Some(new.as_str()))
+        .unwrap();
+    assert_eq!(cmd(&mut cl, &["GET", &staying]).await, bulk("v"));
+
+    // The hint is handled in the background, so give it a moment.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while r.ring().epoch < 2 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        r.ring().epoch,
+        2,
+        "piggyback did not bring the router up to date"
+    );
+    assert_eq!(
+        r.fetches(),
+        fetches_before + 1,
+        "exactly one fetch, triggered by the piggybacked epoch"
+    );
 }
 
 /// While a node is being added, keys that aren't moving are served as fast
